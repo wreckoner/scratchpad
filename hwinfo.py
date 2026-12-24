@@ -1,6 +1,8 @@
 """A small, standard-library-only hardware information viewer."""
 
 import ctypes
+import datetime
+import json
 import os
 import platform
 import re
@@ -39,6 +41,77 @@ def mac_sysctl_value(name):
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
+def run_command(command, timeout=5):
+    """Run a read-only system command and return its standard output."""
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def windows_wmi_query(class_name):
+    """Query WMI through PowerShell without adding a Python dependency."""
+    if os.name != "nt":
+        return []
+    command = [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-CimInstance {} | Select-Object * | ConvertTo-Json -Compress".format(
+            class_name
+        ),
+    ]
+    output = run_command(command, timeout=8)
+    if not output:
+        return []
+    try:
+        data = json.loads(output)
+    except ValueError:
+        return []
+    if isinstance(data, dict):
+        return [data]
+    if isinstance(data, list):
+        return data
+    return []
+
+
+def windows_wmi_value(class_name, property_name):
+    records = windows_wmi_query(class_name)
+    values = []
+    for record in records:
+        value = record.get(property_name)
+        if value not in (None, ""):
+            values.append(str(value).strip())
+    return values
+
+
+def format_windows_datetime(value):
+    if not value:
+        return ""
+    value = str(value).strip()
+    match = re.fullmatch(r"/Date\((-?\d+)([+-]\d{4})?\)/", value)
+    if match:
+        try:
+            timestamp = int(match.group(1)) / 1000
+            return datetime.datetime.fromtimestamp(
+                timestamp, datetime.timezone.utc
+            ).astimezone().strftime("%Y-%m-%d %H:%M")
+        except (OverflowError, OSError, ValueError):
+            return value
+    try:
+        return datetime.datetime.fromisoformat(value).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return value
+
+
 def linux_cpu_name():
     for line in read_text("/proc/cpuinfo").splitlines():
         if line.lower().startswith(("model name", "hardware", "processor")):
@@ -52,10 +125,16 @@ def cpu_details():
     name = platform.processor() or linux_cpu_name()
     logical_count = os.cpu_count()
     physical_count = ""
+    manufacturer = ""
+    clock_speed = ""
+    socket = ""
+    cache = ""
 
     if sys.platform == "darwin":
         name = mac_sysctl_value("machdep.cpu.brand_string") or name
         physical_count = mac_sysctl_value("hw.physicalcpu")
+        logical_count = mac_sysctl_value("hw.logicalcpu") or logical_count
+        cache = mac_sysctl_value("hw.l3cache")
 
     if sys.platform.startswith("linux"):
         cpuinfo = read_text("/proc/cpuinfo")
@@ -74,6 +153,10 @@ def cpu_details():
                     physical_id = value
                 elif key == "core id":
                     core_id = value
+                elif key.lower() == "model name" and not name:
+                    name = value
+                elif key.lower() == "cpu mhz" and not clock_speed:
+                    clock_speed = value
         if pairs:
             physical_count = str(len(pairs))
 
@@ -92,22 +175,47 @@ def cpu_details():
                     )
                 except OSError:
                     pass
+                try:
+                    clock_speed = str(
+                        winreg.QueryValueEx(key, "~MHz")[0]
+                    )
+                except OSError:
+                    pass
         except (ImportError, OSError):
             pass
+
+        processor = windows_wmi_query("Win32_Processor")
+        if processor:
+            first = processor[0]
+            name = str(first.get("Name", name)).strip() or name
+            manufacturer = str(first.get("Manufacturer", "")).strip()
+            physical_count = str(first.get("NumberOfCores", physical_count))
+            logical_count = first.get(
+                "NumberOfLogicalProcessors", logical_count
+            )
+            clock_speed = str(first.get("MaxClockSpeed", clock_speed))
+            socket = str(first.get("SocketDesignation", "")).strip()
 
     if not name:
         name = UNAVAILABLE
 
-    return {
+    details = {
         "Processor": name,
+        "Manufacturer": manufacturer or UNAVAILABLE,
         "Architecture": platform.machine() or UNAVAILABLE,
         "Logical processors": str(logical_count) if logical_count else UNAVAILABLE,
         "Physical cores": physical_count or UNAVAILABLE,
+        "Maximum clock speed": "{} MHz".format(clock_speed) if clock_speed else UNAVAILABLE,
+        "Socket": socket or UNAVAILABLE,
+        "L3 cache": cache or UNAVAILABLE,
     }
+    return details
 
 
 def memory_details():
     total = available = 0
+    swap_total = swap_free = 0
+    modules = []
 
     if os.name == "nt":
         class MemoryStatus(ctypes.Structure):
@@ -131,14 +239,39 @@ def memory_details():
                 available = status.avail_phys
         except (AttributeError, OSError):
             pass
+
+        for index, module in enumerate(windows_wmi_query("Win32_PhysicalMemory"), 1):
+            capacity = module.get("Capacity")
+            speed = module.get("Speed")
+            configured_speed = module.get("ConfiguredClockSpeed")
+            details = []
+            if capacity:
+                details.append(format_bytes(int(capacity)))
+            if module.get("Manufacturer"):
+                details.append(str(module["Manufacturer"]))
+            if module.get("PartNumber"):
+                details.append(str(module["PartNumber"]).strip())
+            if configured_speed or speed:
+                details.append("{} MT/s".format(configured_speed or speed))
+            if module.get("DeviceLocator"):
+                details.append(str(module["DeviceLocator"]))
+            modules.append("DIMM {}: {}".format(index, ", ".join(details)))
+
+        page_files = windows_wmi_query("Win32_PageFileUsage")
+        if page_files:
+            allocated = sum(int(item.get("AllocatedBaseSize", 0)) for item in page_files)
+            swap_total = allocated * 1024 * 1024
+            swap_free = swap_total
     elif sys.platform.startswith("linux"):
         values = {}
         for line in read_text("/proc/meminfo").splitlines():
-            match = re.match(r"^(MemTotal|MemAvailable):\s+(\d+)\s+kB", line)
+            match = re.match(r"^([A-Za-z]+):\s+(\d+)\s+kB", line)
             if match:
                 values[match.group(1)] = int(match.group(2)) * 1024
         total = values.get("MemTotal", 0)
         available = values.get("MemAvailable", 0)
+        swap_total = values.get("SwapTotal", 0)
+        swap_free = values.get("SwapFree", 0)
     elif sys.platform == "darwin":
         try:
             total = int(mac_sysctl_value("hw.memsize"))
@@ -149,6 +282,11 @@ def memory_details():
             available = os.sysconf("SC_AVPHYS_PAGES") * page_size
         except (AttributeError, OSError, ValueError):
             pass
+        swap_text = mac_sysctl_value("vm.swapusage")
+        match = re.search(r"total\s*=\s*([\d.]+)([MK])", swap_text)
+        if match:
+            multiplier = 1024 ** (2 if match.group(2) == "M" else 3)
+            swap_total = int(float(match.group(1)) * multiplier)
     else:
         try:
             page_size = os.sysconf("SC_PAGE_SIZE")
@@ -160,10 +298,20 @@ def memory_details():
         except (AttributeError, OSError, ValueError):
             pass
 
-    return {
+    details = {
         "Installed memory": format_bytes(total) if total else UNAVAILABLE,
         "Available memory": format_bytes(available) if available else UNAVAILABLE,
+        "Memory usage": "{:.1f}%".format(
+            (total - available) / total * 100
+        ) if total else UNAVAILABLE,
+        "Swap / page file": format_bytes(swap_total) if swap_total else UNAVAILABLE,
+        "Swap free": format_bytes(swap_free) if swap_total else UNAVAILABLE,
     }
+    if modules:
+        details["Memory modules"] = "\n".join(modules)
+    else:
+        details["Memory modules"] = UNAVAILABLE
+    return details
 
 
 def format_bytes(size):
@@ -194,6 +342,28 @@ def platform_details():
     }
     if sys.platform == "darwin":
         details["Hardware model"] = mac_sysctl_value("hw.model") or UNAVAILABLE
+
+    if os.name == "nt":
+        computer = windows_wmi_query("Win32_ComputerSystem")
+        if computer:
+            first = computer[0]
+            details["System manufacturer"] = str(
+                first.get("Manufacturer", UNAVAILABLE)
+            ).strip()
+            details["System model"] = str(first.get("Model", UNAVAILABLE)).strip()
+            memory = first.get("TotalPhysicalMemory")
+            if memory:
+                details["Total physical memory"] = format_bytes(int(memory))
+
+        operating_system = windows_wmi_query("Win32_OperatingSystem")
+        if operating_system:
+            first = operating_system[0]
+            details["OS edition"] = str(first.get("Caption", "")).strip()
+            details["OS build"] = str(first.get("BuildNumber", "")).strip()
+            boot_time = format_windows_datetime(first.get("LastBootUpTime"))
+            if boot_time:
+                details["Last boot"] = boot_time
+
     return details
 
 
@@ -239,6 +409,30 @@ def firmware_details():
         except (ImportError, OSError):
             pass
 
+        bios = windows_wmi_query("Win32_BIOS")
+        if bios:
+            first = bios[0]
+            result["BIOS manufacturer"] = str(
+                first.get("Manufacturer", result.get("Manufacturer", ""))
+            ).strip()
+            result["SMBIOS BIOS version"] = str(
+                first.get("SMBIOSBIOSVersion", "")
+            ).strip()
+            release_date = format_windows_datetime(first.get("ReleaseDate"))
+            if release_date:
+                result["BIOS release date"] = release_date
+
+        board = windows_wmi_query("Win32_BaseBoard")
+        if board:
+            first = board[0]
+            result["Board manufacturer"] = str(
+                first.get("Manufacturer", result.get("Board manufacturer", ""))
+            ).strip()
+            result["Board model"] = str(
+                first.get("Product", result.get("Board model", ""))
+            ).strip()
+            result["Board revision"] = str(first.get("Version", "")).strip()
+
     if not result:
         result["Hardware identification"] = UNAVAILABLE
     return result
@@ -248,38 +442,59 @@ def graphics_details():
     devices = []
 
     if os.name == "nt":
-        try:
-            import winreg
+        adapters = windows_wmi_query("Win32_VideoController")
+        for adapter in adapters:
+            name = str(adapter.get("Name", "")).strip()
+            if not name:
+                continue
+            parts = [name]
+            if adapter.get("AdapterRAM"):
+                try:
+                    parts.append(format_bytes(int(adapter["AdapterRAM"])))
+                except (TypeError, ValueError):
+                    pass
+            if adapter.get("DriverVersion"):
+                parts.append("driver {}".format(adapter["DriverVersion"]))
+            driver_date = format_windows_datetime(adapter.get("DriverDate"))
+            if driver_date:
+                parts.append("driver date {}".format(driver_date))
+            if adapter.get("VideoProcessor"):
+                parts.append(str(adapter["VideoProcessor"]))
+            devices.append(", ".join(parts))
 
-            key_path = (
-                r"SYSTEM\CurrentControlSet\Control\Class"
-                r"\{4d36e968-e325-11ce-bfc1-08002be10318}"
-            )
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
-                index = 0
-                while True:
-                    try:
-                        subkey_name = winreg.EnumKey(key, index)
-                    except OSError:
-                        break
-                    index += 1
-                    try:
-                        with winreg.OpenKey(key, subkey_name) as device_key:
-                            description = winreg.QueryValueEx(
-                                device_key, "DriverDesc"
-                            )[0]
-                            provider = winreg.QueryValueEx(
-                                device_key, "ProviderName"
-                            )[0]
-                            devices.append(
-                                "{} ({})".format(description, provider)
-                                if provider
-                                else str(description)
-                            )
-                    except OSError:
-                        continue
-        except (ImportError, OSError):
-            pass
+        if not devices:
+            try:
+                import winreg
+
+                key_path = (
+                    r"SYSTEM\CurrentControlSet\Control\Class"
+                    r"\{4d36e968-e325-11ce-bfc1-08002be10318}"
+                )
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
+                    index = 0
+                    while True:
+                        try:
+                            subkey_name = winreg.EnumKey(key, index)
+                        except OSError:
+                            break
+                        index += 1
+                        try:
+                            with winreg.OpenKey(key, subkey_name) as device_key:
+                                description = winreg.QueryValueEx(
+                                    device_key, "DriverDesc"
+                                )[0]
+                                provider = winreg.QueryValueEx(
+                                    device_key, "ProviderName"
+                                )[0]
+                                devices.append(
+                                    "{} ({})".format(description, provider)
+                                    if provider
+                                    else str(description)
+                                )
+                        except OSError:
+                            continue
+            except (ImportError, OSError):
+                pass
     elif sys.platform.startswith("linux"):
         drm_path = "/sys/class/drm"
         try:
@@ -299,6 +514,23 @@ def graphics_details():
                 if product:
                     identities.append("device {}".format(product))
                 devices.append("{} ({})".format(entry, ", ".join(identities)))
+    elif sys.platform == "darwin":
+        output = run_command(
+            ["system_profiler", "SPDisplaysDataType", "-json"], timeout=8
+        )
+        if output:
+            try:
+                data = json.loads(output)
+                displays = data.get("SPDisplaysDataType", [])
+                for index, display in enumerate(displays, 1):
+                    parts = [str(display.get("sppci_model", "Display"))]
+                    if display.get("sppci_vendor"):
+                        parts.append(str(display["sppci_vendor"]))
+                    if display.get("sppci_bus"):
+                        parts.append(str(display["sppci_bus"]))
+                    devices.append("Adapter {}: {}".format(index, ", ".join(parts)))
+            except ValueError:
+                pass
 
     return {
         "Graphics adapter {}".format(index + 1): device
@@ -308,6 +540,7 @@ def graphics_details():
 
 def storage_details():
     roots = []
+    devices = []
 
     if os.name == "nt":
         try:
@@ -319,6 +552,22 @@ def storage_details():
             ]
         except (AttributeError, OSError):
             roots = [os.path.abspath(os.sep)]
+
+        for index, disk in enumerate(windows_wmi_query("Win32_DiskDrive"), 1):
+            model = str(disk.get("Model", "")).strip()
+            if not model:
+                continue
+            parts = [model]
+            if disk.get("InterfaceType"):
+                parts.append(str(disk["InterfaceType"]))
+            if disk.get("Size"):
+                try:
+                    parts.append(format_bytes(int(disk["Size"])))
+                except (TypeError, ValueError):
+                    pass
+            if disk.get("MediaType"):
+                parts.append(str(disk["MediaType"]))
+            devices.append("Disk {}: {}".format(index, ", ".join(parts)))
     elif sys.platform.startswith("linux"):
         ignored_types = {
             "autofs", "cgroup", "cgroup2", "debugfs", "devpts", "devtmpfs",
@@ -339,14 +588,51 @@ def storage_details():
             if mountpoint not in seen:
                 seen.add(mountpoint)
                 roots.append(mountpoint)
-    elif sys.platform == "darwin" and os.path.isdir("/Volumes"):
-        try:
-            roots = ["/"] + [
-                os.path.join("/Volumes", name)
-                for name in os.listdir("/Volumes")
-            ]
-        except OSError:
-            roots = ["/"]
+
+        lsblk = run_command(
+            ["lsblk", "-b", "-o", "NAME,TYPE,SIZE,MODEL,MOUNTPOINT", "-n"],
+            timeout=5,
+        )
+        for line in lsblk.splitlines():
+            fields = line.split(None, 4)
+            if len(fields) < 3 or fields[1] != "disk":
+                continue
+            name, size = fields[0], fields[2]
+            model = fields[3] if len(fields) > 3 else ""
+            parts = [name, format_bytes(int(size))]
+            if model:
+                parts.append(model)
+            devices.append(", ".join(parts))
+    elif sys.platform == "darwin":
+        if os.path.isdir("/Volumes"):
+            try:
+                roots = ["/"] + [
+                    os.path.join("/Volumes", name)
+                    for name in os.listdir("/Volumes")
+                ]
+            except OSError:
+                roots = ["/"]
+        output = run_command(
+            ["system_profiler", "SPStorageDataType", "-json"], timeout=8
+        )
+        if output:
+            try:
+                data = json.loads(output)
+                for index, storage in enumerate(
+                    data.get("SPStorageDataType", []), 1
+                ):
+                    name = str(storage.get("_name", "Storage"))
+                    size = storage.get("size_in_bytes")
+                    parts = [name]
+                    if size:
+                        parts.append(format_bytes(int(size)))
+                    if storage.get("protocol"):
+                        parts.append(str(storage["protocol"]))
+                    if storage.get("device_model"):
+                        parts.append(str(storage["device_model"]))
+                    devices.append("Device {}: {}".format(index, ", ".join(parts)))
+            except ValueError:
+                pass
     else:
         roots = [os.path.abspath(os.sep)]
 
@@ -359,7 +645,11 @@ def storage_details():
         volumes[root] = "total {}, free {}".format(
             format_bytes(usage.total), format_bytes(usage.free)
         )
-    return volumes or {"Storage": UNAVAILABLE}
+
+    result = dict(volumes)
+    if devices:
+        result["Physical disks"] = "\n".join(devices)
+    return result or {"Storage": UNAVAILABLE}
 
 
 def sensor_details():
@@ -384,7 +674,76 @@ def sensor_details():
         label = read_text(os.path.join(path, "type")) or zone
         temperatures[label] = "{:.1f} °C".format(celsius)
 
+    if os.name == "nt":
+        for index, temperature in enumerate(
+            windows_wmi_query("Win32_TemperatureProbe"), 1
+        ):
+            value = temperature.get("CurrentReading")
+            if value is None:
+                continue
+            label = str(temperature.get("Description", "Sensor {}".format(index)))
+            temperatures[label] = "{} °C".format(value)
+
     return temperatures or {"Temperature sensors": UNAVAILABLE}
+
+
+def network_details():
+    adapters = []
+
+    if os.name == "nt":
+        for adapter in windows_wmi_query("Win32_NetworkAdapter"):
+            if not adapter.get("PhysicalAdapter"):
+                continue
+            name = str(adapter.get("Name", "")).strip()
+            if not name:
+                continue
+            parts = [name]
+            if adapter.get("MACAddress"):
+                parts.append(str(adapter["MACAddress"]))
+            speed = adapter.get("Speed")
+            if speed and int(speed) < 2 ** 53:
+                parts.append("{} Mbps".format(int(speed) // 1000000))
+            if adapter.get("NetConnectionID"):
+                parts.append(str(adapter["NetConnectionID"]))
+            adapters.append(", ".join(parts))
+    elif sys.platform.startswith("linux"):
+        net_path = "/sys/class/net"
+        try:
+            interfaces = sorted(os.listdir(net_path))
+        except OSError:
+            interfaces = []
+        for index, interface in enumerate(interfaces, 1):
+            if interface == "lo":
+                continue
+            address = read_text(
+                os.path.join(net_path, interface, "address")
+            )
+            speed = read_text(os.path.join(net_path, interface, "speed"))
+            parts = [interface]
+            if address:
+                parts.append(address)
+            if speed and speed.isdigit():
+                parts.append("{} Mbps".format(int(speed)))
+            adapters.append("Adapter {}: {}".format(index, ", ".join(parts)))
+    elif sys.platform == "darwin":
+        output = run_command(
+            ["networksetup", "-listallhardwareports"], timeout=5
+        )
+        current = []
+        for line in output.splitlines():
+            if ":" in line:
+                if current:
+                    adapters.append(", ".join(current))
+                current = [line.strip()]
+            elif current and line.strip():
+                current.append(line.strip())
+        if current:
+            adapters.append(", ".join(current))
+
+    return {
+        "Network adapter {}".format(index + 1): adapter
+        for index, adapter in enumerate(adapters)
+    } or {"Network adapter": UNAVAILABLE}
 
 
 def collect_hardware_info():
@@ -394,6 +753,7 @@ def collect_hardware_info():
         "Memory": memory_details(),
         "Graphics": graphics_details(),
         "Storage": storage_details(),
+        "Network": network_details(),
         "Sensors": sensor_details(),
     }
 
@@ -451,7 +811,12 @@ class HardwareInfoApp:
             y_scroll.grid(row=0, column=1, sticky="ns")
             x_scroll.grid(row=1, column=0, sticky="ew")
             for label, value in values.items():
-                tree.insert("", tk.END, text=label, values=(value,))
+                if "\n" in str(value):
+                    parent = tree.insert("", tk.END, text=label, values=())
+                    for line in str(value).splitlines():
+                        tree.insert(parent, tk.END, text=line, values=())
+                else:
+                    tree.insert("", tk.END, text=label, values=(value,))
             self.notebook.add(frame, text=category)
 
         self.status.set("Information refreshed")
@@ -460,7 +825,14 @@ class HardwareInfoApp:
         lines = []
         for category, values in self.data.items():
             lines.append("[{}]".format(category))
-            lines.extend("{}: {}".format(key, value) for key, value in values.items())
+            for key, value in values.items():
+                if "\n" in str(value):
+                    lines.append("{}:".format(key))
+                    lines.extend(
+                        "  {}".format(line) for line in str(value).splitlines()
+                    )
+                else:
+                    lines.append("{}: {}".format(key, value))
             lines.append("")
         try:
             self.root.clipboard_clear()
