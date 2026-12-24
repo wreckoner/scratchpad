@@ -470,7 +470,23 @@ class HardwareInfoApp:
             messagebox.showerror("Copy failed", str(error), parent=self.root)
 
 
+def configure_tk_runtime():
+    """Point Tcl/Tk at the base Python installation when running in a venv."""
+    if sys.prefix == sys.base_prefix:
+        return
+
+    tcl_root = os.path.join(sys.base_prefix, "tcl")
+    tcl_library = os.path.join(tcl_root, "tcl8.6")
+    tk_library = os.path.join(tcl_root, "tk8.6")
+    if not os.path.isdir(tcl_library) or not os.path.isdir(tk_library):
+        return
+
+    os.environ.setdefault("TCL_LIBRARY", tcl_library)
+    os.environ.setdefault("TK_LIBRARY", tk_library)
+
+
 def main():
+    configure_tk_runtime()
     try:
         root = tk.Tk()
     except tk.TclError as error:
