@@ -20,13 +20,13 @@ control.
 
 ## Scripts
 
-### Hardware information (`hwinfo.py`)
+### Hardware information (`kitinspect.py`)
 
 Open a cross-platform Tkinter window with system, processor, memory, graphics,
-storage, and available temperature-sensor information:
+storage, network, and available temperature-sensor information:
 
 ```text
-python hwinfo.py
+python kitinspect.py
 ```
 
 It uses only Python's standard library. The hardware details shown depend on

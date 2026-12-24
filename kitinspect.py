@@ -816,7 +816,7 @@ class HardwareInfoApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("HWInfo - Hardware Information")
+        self.root.title("KitInspect - Hardware Information")
         self.root.geometry("900x600")
         self.root.minsize(620, 420)
         self.data = {}
@@ -994,7 +994,7 @@ def main():
     try:
         root = tk.Tk()
     except tk.TclError as error:
-        print("Unable to start the HWInfo window: {}".format(error), file=sys.stderr)
+        print("Unable to start the KitInspect window: {}".format(error), file=sys.stderr)
         return 1
     HardwareInfoApp(root)
     root.mainloop()
