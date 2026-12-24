@@ -439,21 +439,73 @@ def firmware_details():
     return result
 
 
+def windows_display_adapter_vram():
+    """Read 64-bit adapter memory from the display class registry keys.
+
+    Win32_VideoController.AdapterRAM is a 32-bit value that wraps around
+    for cards with more than 4 GB of VRAM, so prefer qwMemorySize.
+    """
+    result = {}
+    try:
+        import winreg
+
+        key_path = (
+            r"SYSTEM\CurrentControlSet\Control\Class"
+            r"\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        )
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
+            index = 0
+            while True:
+                try:
+                    subkey_name = winreg.EnumKey(key, index)
+                except OSError:
+                    break
+                index += 1
+                try:
+                    with winreg.OpenKey(key, subkey_name) as device_key:
+                        description = winreg.QueryValueEx(
+                            device_key, "DriverDesc"
+                        )[0]
+                        memory = None
+                        try:
+                            memory = winreg.QueryValueEx(
+                                device_key, "HardwareInformation.qwMemorySize"
+                            )[0]
+                        except OSError:
+                            try:
+                                memory = winreg.QueryValueEx(
+                                    device_key, "HardwareInformation.MemorySize"
+                                )[0]
+                            except OSError:
+                                memory = None
+                        if memory:
+                            result[str(description).strip()] = int(memory)
+                except OSError:
+                    continue
+    except (ImportError, OSError):
+        pass
+    return result
+
+
 def graphics_details():
     devices = []
 
     if os.name == "nt":
+        registry_vram = windows_display_adapter_vram()
         adapters = windows_wmi_query("Win32_VideoController")
         for adapter in adapters:
             name = str(adapter.get("Name", "")).strip()
             if not name:
                 continue
             parts = [name]
-            if adapter.get("AdapterRAM"):
+            vram = registry_vram.get(name)
+            if vram is None and adapter.get("AdapterRAM"):
                 try:
-                    parts.append(format_bytes(int(adapter["AdapterRAM"])))
+                    vram = int(adapter["AdapterRAM"])
                 except (TypeError, ValueError):
-                    pass
+                    vram = None
+            if vram:
+                parts.append(format_bytes(vram))
             if adapter.get("DriverVersion"):
                 parts.append("driver {}".format(adapter["DriverVersion"]))
             driver_date = format_windows_datetime(adapter.get("DriverDate"))
