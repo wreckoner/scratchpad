@@ -788,6 +788,12 @@ class HardwareInfoApp:
         self.root.update_idletasks()
         self.data = collect_hardware_info()
 
+        current_title = (
+            self.notebook.tab(self.notebook.select(), "text")
+            if self.notebook.tabs()
+            else ""
+        )
+
         for tab_id in self.notebook.tabs():
             self.notebook.forget(tab_id)
 
@@ -818,6 +824,14 @@ class HardwareInfoApp:
                 else:
                     tree.insert("", tk.END, text=label, values=(value,))
             self.notebook.add(frame, text=category)
+
+        if current_title:
+            titles = [
+                self.notebook.tab(tab_id, "text")
+                for tab_id in self.notebook.tabs()
+            ]
+            if current_title in titles:
+                self.notebook.select(titles.index(current_title))
 
         self.status.set("Information refreshed")
 
