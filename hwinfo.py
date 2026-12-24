@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -759,21 +760,29 @@ def collect_hardware_info():
 
 
 class HardwareInfoApp:
+    CATEGORIES = ("System", "Processor", "Memory", "Graphics", "Storage", "Network", "Sensors")
+
     def __init__(self, root):
         self.root = root
         self.root.title("HWInfo - Hardware Information")
         self.root.geometry("900x600")
         self.root.minsize(620, 420)
+        self.data = {}
+        self.refresh_job = None
+        self.loading = False
 
         header = ttk.Frame(root, padding=(12, 10))
         header.pack(fill=tk.X)
         ttk.Label(
             header, text="Hardware Information", font=("TkDefaultFont", 16, "bold")
         ).pack(side=tk.LEFT)
-        ttk.Button(header, text="Copy report", command=self.copy_report).pack(
-            side=tk.RIGHT, padx=(8, 0)
+        self.refresh_button = ttk.Button(
+            header, text="Refresh", command=self.refresh
         )
-        ttk.Button(header, text="Refresh", command=self.refresh).pack(side=tk.RIGHT)
+        self.refresh_button.pack(side=tk.RIGHT, padx=(8, 0))
+        ttk.Button(header, text="Copy report", command=self.copy_report).pack(
+            side=tk.RIGHT
+        )
 
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
@@ -781,13 +790,67 @@ class HardwareInfoApp:
         ttk.Label(root, textvariable=self.status, anchor=tk.W, padding=(12, 4)).pack(
             fill=tk.X
         )
+
+        self.build_placeholder_tabs()
         self.refresh()
 
+    def build_placeholder_tabs(self):
+        for category in self.CATEGORIES:
+            frame = ttk.Frame(self.notebook, padding=8)
+            frame.columnconfigure(0, weight=1)
+            frame.rowconfigure(0, weight=1)
+
+            tree = ttk.Treeview(
+                frame, columns=("value",), show="tree headings", selectmode="browse"
+            )
+            tree.heading("#0", text="Item", anchor=tk.W)
+            tree.heading("value", text="Value", anchor=tk.W)
+            tree.column("#0", width=220, minwidth=140, stretch=False)
+            tree.column("value", width=560, minwidth=200, stretch=True)
+
+            y_scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=tree.yview)
+            x_scroll = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=tree.xview)
+            tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+            tree.grid(row=0, column=0, sticky="nsew")
+            y_scroll.grid(row=0, column=1, sticky="ns")
+            x_scroll.grid(row=1, column=0, sticky="ew")
+            tree.insert("", tk.END, text="Loading...", values=())
+            self.notebook.add(frame, text=category)
+
     def refresh(self):
+        if self.loading:
+            return
+        self.loading = True
+        self.refresh_button.state(["disabled"])
         self.status.set("Reading system information...")
         self.root.update_idletasks()
-        self.data = collect_hardware_info()
 
+        def worker():
+            try:
+                data = collect_hardware_info()
+                error = None
+            except Exception as exc:  # noqa: BLE001 - surface worker errors in the GUI
+                data = None
+                error = str(exc)
+            self.root.after(0, lambda: self.finish_refresh(data, error))
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+
+    def finish_refresh(self, data, error):
+        self.loading = False
+        self.refresh_button.state(["!disabled"])
+
+        if error:
+            self.status.set("Refresh failed: {}".format(error))
+            messagebox.showerror("Refresh failed", error, parent=self.root)
+            return
+
+        if data is None:
+            self.status.set("Refresh failed: no data returned")
+            return
+
+        self.data = data
         current_title = (
             self.notebook.tab(self.notebook.select(), "text")
             if self.notebook.tabs()
@@ -797,7 +860,7 @@ class HardwareInfoApp:
         for tab_id in self.notebook.tabs():
             self.notebook.forget(tab_id)
 
-        for category, values in self.data.items():
+        for category, values in data.items():
             frame = ttk.Frame(self.notebook, padding=8)
             frame.columnconfigure(0, weight=1)
             frame.rowconfigure(0, weight=1)
@@ -836,6 +899,9 @@ class HardwareInfoApp:
         self.status.set("Information refreshed")
 
     def copy_report(self):
+        if not self.data:
+            self.status.set("No hardware information available yet")
+            return
         lines = []
         for category, values in self.data.items():
             lines.append("[{}]".format(category))
