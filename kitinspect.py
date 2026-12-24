@@ -811,6 +811,35 @@ def collect_hardware_info():
     }
 
 
+def create_app_icon(root):
+    """Draw a small chip-motif icon in code; no external files needed."""
+    size = 32
+    image = tk.PhotoImage(width=size, height=size)
+    background = "#1e2430"
+    chip = "#4f8ef7"
+    pin = "#9db7e8"
+    core = "#ffd166"
+
+    image.put(background, to=(0, 0, size, size))
+    # Chip body.
+    image.put(chip, to=(6, 6, 26, 26))
+    # Core highlight.
+    image.put(core, to=(12, 12, 20, 20))
+    # Pins on all four sides.
+    for offset in (8, 14, 20):
+        image.put(pin, to=(offset, 2, offset + 3, 6))
+        image.put(pin, to=(offset, 26, offset + 3, 30))
+        image.put(pin, to=(2, offset, 6, offset + 3))
+        image.put(pin, to=(26, offset, 30, offset + 3))
+
+    try:
+        root.iconphoto(True, image)
+    except tk.TclError:
+        pass
+    # Keep a reference so the image is not garbage-collected.
+    root.kitinspect_icon = image
+
+
 class HardwareInfoApp:
     CATEGORIES = ("System", "Processor", "Memory", "Graphics", "Storage", "Network", "Sensors")
 
@@ -822,6 +851,7 @@ class HardwareInfoApp:
         self.data = {}
         self.refresh_job = None
         self.loading = False
+        create_app_icon(root)
 
         header = ttk.Frame(root, padding=(12, 10))
         header.pack(fill=tk.X)
